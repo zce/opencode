@@ -338,6 +338,9 @@ fn folder_of(id: &str) -> String {
     if crate::dirs::rooted() {
         return "rune-opencode".to_owned();
     }
+    if let Some(dir) = crate::dirs::app_dir_override() {
+        return dir.to_owned();
+    }
     if id == win_install::STABLE_ID || id == "anomaly.opencode-rune.stable" {
         return "rune-opencode.stable".to_owned();
     }

@@ -33,6 +33,15 @@ use crate::App;
 const APP_ID: &str = "rune-opencode";
 const DEBUG_APP_ID: &str = "rune-opencode.debug";
 
+/// Optional build-time profile folder id. The personal Fedora stable build pins
+/// `OPENCODE_RUNE_APP_DIR=opencode-desktop` so its XDG profile stays at one stable name across
+/// upstream profile/channel renames.
+const APP_DIR_OVERRIDE: Option<&str> = option_env!("OPENCODE_RUNE_APP_DIR");
+
+pub(crate) fn app_dir_override() -> Option<&'static str> {
+    APP_DIR_OVERRIDE.filter(|id| !id.is_empty())
+}
+
 /// The app's folders, for code that removes them (`install`).
 pub(crate) fn app() -> Option<&'static AppDirs> {
     static DIRS: OnceLock<Option<AppDirs>> = OnceLock::new();
@@ -42,7 +51,12 @@ pub(crate) fn app() -> Option<&'static AppDirs> {
         if dirs.is_rooted() {
             return Some(dirs);
         }
-        AppDirs::new(if cfg!(debug_assertions) { DEBUG_APP_ID } else { release_id() })
+        let id = match app_dir_override() {
+            Some(id) => id.to_owned(),
+            None if cfg!(debug_assertions) => DEBUG_APP_ID.to_owned(),
+            None => release_id().to_owned(),
+        };
+        AppDirs::new(&id)
     })
     .as_ref()
 }

@@ -49,6 +49,18 @@ Linux packages (`.tar.zst`, AppImage, DEB, RPM) are built on Ubuntu 24.04 target
 
 Every CLI, Docker, desktop, sidecar engine, attestation, WinGet, and GitHub-release artifact download verifies the producing job's `SHA256SUMS` digest (`require-digests: "true"`).
 
+## Local Fedora RPM
+
+```sh
+bash packages/desktop/apps/desktop/scripts/package-fedora.sh 2.6.3-zce.1 /path/to/output
+```
+
+This builds an unsigned RPM in a disposable Fedora 45 Podman container. No host toolchain, checkout mount, install, or publish is involved. The package uses the official stable OpenCode identity: RPM `opencode`, `/usr/bin/opencode`, app id `ai.opencode.desktop`, title `OpenCode`, URL scheme `opencode`, build channel `stable`, and the upstream `opencode-rune <version> (stable)` version string, so it installs as the official `opencode` package. Its Linux desktop profile directory is fixed to `opencode-desktop` (config `~/.config/opencode-desktop`, data `~/.local/share/opencode-desktop`, state/logs `~/.local/state/opencode-desktop`, cache `~/.cache/opencode-desktop`), independent of upstream's `rune-opencode` channel folder names. Its hicolor icons are rendered from `apps/desktop/assets/icon-prod/art-512.png` with the same 824/1024 body and transparent bleed margin and shadow as the `icon-1024.png` reference. The build pins the published browser wrapper, CEF runtime, and office engine SHA-256 values.
+
+On Wayland without `xdg-decoration` (including GNOME), the application draws its own 44 pt titlebar row with the window controls in it; it keeps normal decorations on X11 and compositors advertising the protocol. Upstream Rune's Wayland CSD frame in `rune-window` rounds all four corners and draws a 1 pt floating border (Rune PR #7948); the personal Fedora branch follows upstream's Rune pin, which includes it, and applies no Rune patches at build time. It does not affect the other Linux packages. The personal `Personal Fedora RPM` workflow builds the same recipe and uploads only a workflow artifact; it creates no GitHub release and uses no secrets.
+
+If Fedora's default mirrors are slow, set `OPENCODE_FEDORA_MIRROR` to the HTTPS root of a Fedora mirror, for example `https://mirrors.ustc.edu.cn/fedora/linux`.
+
 ## Browser engine
 
 The desktop starts without CEF and downloads the embedded browser engine on first use from `https://opencode.ai/update/api/<channel>/browser-engine/opencode` (`channel=dev` for `OpenCode Dev`, `channel=latest` for `OpenCode`; `name=browser-engine`, `distribution=opencode`). Each release atomically publishes 18 targets across all six desktop architectures alongside up to 16 prior releases in `metadata.history` and a normalized `revoked_versions` array:
