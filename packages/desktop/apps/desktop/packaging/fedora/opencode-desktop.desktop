@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCode
+Exec=/usr/bin/opencode %u
+Icon=opencode
+Categories=Development;
+Terminal=false
+NoDisplay=true
