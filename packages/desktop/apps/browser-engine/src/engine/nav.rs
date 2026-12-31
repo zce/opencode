@@ -74,7 +74,7 @@ impl EngineManager {
             retain_hidden_frame: true,
             host_clipboard: true,
             #[cfg(target_os = "linux")]
-            x11_clipboard: crate::linux_gpu::is_x11(),
+            x11_clipboard: crate::linux_gpu::uses_host_clipboard(),
             #[cfg(not(target_os = "linux"))]
             x11_clipboard: false,
             #[cfg(target_os = "linux")]
