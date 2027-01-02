@@ -1,0 +1,340 @@
+name: Personal Fedora RPM
+
+# Builds the personal Fedora 45 RPM of fedora/personal-linux. The engine job first reuses or builds
+# and publishes the custom browser engine release for the current CEF version and ENGINE_REVISION
+# (`wayland-engine-<cef>.<rev>`). The rpm job then builds and verifies the RPM against that release's
+# index URL and archive SHA-256, and uploads the RPM as a workflow artifact.
+#
+# Packages the official stable OpenCode identity (opencode / OpenCode / ai.opencode.desktop, channel
+# stable, version OPENCODE_RUNE_VERSION) with the fixed Linux profile directory `opencode-desktop`,
+# and renders Linux icons from the stable icon-prod artwork with the same 824/1024 bleed margin as
+# icon-1024.png.
+#
+# The upstream Rune revision pinned by packages/desktop/Cargo.toml is fetched by the recipe at build
+# time, so the pushed commit must carry an anomalyco/rune pin. Bump OPENCODE_RUNE_VERSION below for a new build.
+#
+# The build runs in containers through the runner's Docker; the runner itself installs no Rust,
+# CEF or Fedora development packages. Only the cargo registry and Rust toolchain are cached, under
+# runner.temp.
+
+on:
+  push:
+    branches: [fedora/personal-linux]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: personal-fedora-rpm
+  cancel-in-progress: false
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      source: ${{ steps.result.outputs.source }}
+      sha256: ${{ steps.result.outputs.sha256 }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      reused: ${{ steps.resolve.outputs.reused }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - id: meta
+        name: Validate engine inputs and resolve release
+        run: |
+          set -euo pipefail
+          (
+            cd packages/desktop
+            node scripts/guardrails/engine-revision.mjs
+          )
+          cef=$(awk '{sub(/\r$/,"")} /^name = "cef-dll-sys"$/{f=1;next} f && /^version = /{sub(/^version = "[^+]*\+/, ""); sub(/"$/, ""); print; exit}' packages/desktop/apps/browser-engine/Cargo.lock)
+          rev=$(sed -n 's/^pub const ENGINE_REVISION: u32 = \([0-9]*\);$/\1/p' packages/desktop/crates/browser-pane/src/installer.rs)
+          [[ $cef =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $rev =~ ^[0-9]+$ ]]
+          {
+            echo "cef=$cef"
+            echo "rev=$rev"
+            echo "version=$cef-$rev"
+            echo "tag=wayland-engine-$cef.$rev"
+            echo "archive=OpenCode-Browser-Engine-$cef.$rev-linux-x64.tar.zst"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: resolve
+        name: Check for an existing engine release
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          source="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/index.json"
+          if curl -fsSL --retry 2 --connect-timeout 15 "$source" -o "$RUNNER_TEMP/index.json"; then
+            if jq -e --arg ver "$VERSION" '.release.version == $ver' "$RUNNER_TEMP/index.json" >/dev/null; then
+              sha=$(jq -er '.release.targets["linux-x64"].sha256' "$RUNNER_TEMP/index.json")
+              url=$(jq -er '.release.targets["linux-x64"].url' "$RUNNER_TEMP/index.json")
+              if [[ $sha =~ ^[0-9a-f]{64}$ ]] && curl -fsIL --retry 2 --connect-timeout 15 "$url" >/dev/null; then
+                {
+                  echo "reused=true"
+                  echo "source=$source"
+                  echo "sha256=$sha"
+                } >> "$GITHUB_OUTPUT"
+                echo "Reusing existing engine release $TAG ($sha)"
+                exit 0
+              fi
+            fi
+          fi
+          echo "reused=false" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the cargo cache
+        if: steps.resolve.outputs.reused != 'true'
+        run: mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/rustup" "$RUNNER_TEMP/engine-dist"
+
+      - name: Cache the Rust toolchain and the cargo registry
+        if: steps.resolve.outputs.reused != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo
+            ${{ runner.temp }}/rustup
+          key: fedora45-cargo-${{ hashFiles('packages/desktop/Cargo.lock', 'packages/desktop/apps/browser-engine/Cargo.lock', 'packages/desktop/rust-toolchain.toml') }}
+          restore-keys: fedora45-cargo-
+
+      - name: Build the custom browser engine wrapper in Fedora 45
+        if: steps.resolve.outputs.reused != 'true'
+        env:
+          FEDORA_IMAGE: registry.fedoraproject.org/fedora:45
+          ENGINE_OUT: ${{ runner.temp }}/engine-dist
+        run: |
+          set -euo pipefail
+          docker run --rm --init \
+            -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$ENGINE_OUT":/out \
+            -v "$RUNNER_TEMP/cargo":/root/.cargo \
+            -v "$RUNNER_TEMP/rustup":/root/.rustup \
+            -e OPENCODE_FEDORA_ENGINE_OUT=/out \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -w /src \
+            "$FEDORA_IMAGE" bash -euc 'bash packages/desktop/apps/desktop/packaging/fedora/build-engine.sh'
+
+      - id: publish
+        name: Publish the custom browser engine release
+        if: steps.resolve.outputs.reused != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          CEF: ${{ steps.meta.outputs.cef }}
+          REV: ${{ steps.meta.outputs.rev }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive }}
+          ENGINE_OUT: ${{ runner.temp }}/engine-dist
+        run: |
+          set -euo pipefail
+          archive="$ENGINE_OUT/$ARCHIVE_NAME"
+          [[ -f "$archive" && -f "$ENGINE_OUT/index.json" ]]
+          sha=$(sha256sum "$archive" | cut -d' ' -f1)
+          jq -e --arg sha "$sha" '.release.targets["linux-x64"].sha256 == $sha' "$ENGINE_OUT/index.json" >/dev/null
+          source="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/index.json"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ARCHIVE_NAME}"
+          jq --arg url "$url" '.release.targets["linux-x64"].url = $url' "$ENGINE_OUT/index.json" > "$RUNNER_TEMP/index.json"
+          mv "$RUNNER_TEMP/index.json" "$ENGINE_OUT/index.json"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$archive" "$ENGINE_OUT/index.json"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Wayland browser engine ${CEF}.${REV}" \
+              --notes "Custom OpenCode browser engine wrapper for personal Fedora RPM: native Wayland Ozone with host-supplied OSR scale. Based on official CEF ${CEF}." \
+              "$archive" "$ENGINE_OUT/index.json"
+          fi
+          {
+            echo "source=$source"
+            echo "sha256=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: result
+        name: Resolve engine release outputs
+        env:
+          REUSED: ${{ steps.resolve.outputs.reused }}
+          RESOLVE_SOURCE: ${{ steps.resolve.outputs.source }}
+          RESOLVE_SHA: ${{ steps.resolve.outputs.sha256 }}
+          PUBLISH_SOURCE: ${{ steps.publish.outputs.source }}
+          PUBLISH_SHA: ${{ steps.publish.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$REUSED" == "true" ]]; then
+            {
+              echo "source=$RESOLVE_SOURCE"
+              echo "sha256=$RESOLVE_SHA"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "source=$PUBLISH_SOURCE"
+              echo "sha256=$PUBLISH_SHA"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  rpm:
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OPENCODE_RUNE_VERSION: 2.7.0-zce.19
+      FEDORA_IMAGE: registry.fedoraproject.org/fedora:45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Validate the version
+        run: |
+          [[ "$OPENCODE_RUNE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-zce\.[0-9]+$ ]] || {
+            echo "::error::Version must look like 2.5.1-zce.1."
+            exit 1
+          }
+
+      - name: Prepare the cargo cache
+        run: mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/rustup" "$GITHUB_WORKSPACE/out"
+
+      - name: Cache the Rust toolchain and the cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo
+            ${{ runner.temp }}/rustup
+          key: fedora45-cargo-${{ hashFiles('packages/desktop/Cargo.lock', 'packages/desktop/apps/browser-engine/Cargo.lock', 'packages/desktop/rust-toolchain.toml') }}
+          restore-keys: fedora45-cargo-
+
+      - id: build
+        name: Build the RPM in Fedora 45
+        env:
+          CUSTOM_BROWSER_ENGINE_SOURCE: ${{ needs.engine.outputs.source }}
+          CUSTOM_BROWSER_ENGINE_SHA256: ${{ needs.engine.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CUSTOM_BROWSER_ENGINE_SOURCE" && "$CUSTOM_BROWSER_ENGINE_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::Engine release outputs are missing."
+            exit 1
+          }
+          src="$RUNNER_TEMP/src"
+          rm -rf "$src"
+          mkdir -p "$src"
+          cp -a "$GITHUB_WORKSPACE/." "$src/"
+          name="opencode-$OPENCODE_RUNE_VERSION-1.$(uname -m).rpm"
+          docker run --rm --init \
+            -v "$src":/src \
+            -v "$RUNNER_TEMP/cargo":/root/.cargo \
+            -v "$RUNNER_TEMP/rustup":/root/.rustup \
+            -v "$GITHUB_WORKSPACE/out":/out \
+            -w /src \
+            -e OPENCODE_RUNE_VERSION \
+            -e OPENCODE_FEDORA_OUT=/out \
+            -e CUSTOM_BROWSER_ENGINE_SOURCE \
+            -e CUSTOM_BROWSER_ENGINE_SHA256 \
+            "$FEDORA_IMAGE" \
+            bash -euc 'bash packages/desktop/apps/desktop/packaging/fedora/build.sh' > "$GITHUB_WORKSPACE/out/$name"
+          echo "rpm=$name" >> "$GITHUB_OUTPUT"
+
+      - id: verify
+        name: Verify the RPM
+        run: |
+          set -euo pipefail
+          info="$GITHUB_WORKSPACE/out/build-info.env"
+          [ -f "$info" ]
+          set -a
+          . "$info"
+          set +a
+          docker run --rm --init \
+            -v "$GITHUB_WORKSPACE/out":/out:ro \
+            -e EXPECTED="$OPENCODE_RUNE_VERSION" \
+            -e PIN="$browser_wrapper_sha256" \
+            -e CEF_PIN="$browser_cef_sha256" \
+            -e OFFICE_PIN="$office_sha256" \
+            -e RPM="${{ steps.build.outputs.rpm }}" \
+            "$FEDORA_IMAGE" bash -euc '
+              dnf -qy --disablerepo=fedora-cisco-openh264 --setopt=timeout=30 --setopt=retries=2 install rpm >/dev/null
+              rpm_file="/out/$RPM"
+              name=$(rpm -qp --qf "%{NAME}" "$rpm_file")
+              [[ "$name" == opencode ]]
+              rpm -qp --qf "%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n" "$rpm_file"
+              files=$(rpm -qpl "$rpm_file")
+              grep -Fx /usr/bin/opencode <<< "$files"
+              grep -Fx /usr/share/applications/ai.opencode.desktop.desktop <<< "$files"
+              grep -Fx /usr/share/applications/opencode-desktop.desktop <<< "$files"
+              for size in 16 22 24 32 48 64 128 256 512; do
+                grep -Fx "/usr/share/icons/hicolor/${size}x${size}/apps/opencode.png" <<< "$files"
+              done
+              grep -Fx /usr/share/doc/opencode/LICENSE <<< "$files"
+              grep -Fx /usr/share/doc/opencode/THIRD_PARTY_NOTICES.md <<< "$files"
+              grep -Eq '^/usr/share/opencode/i18n/[^/]+\.txt$' <<< "$files"
+              grep -Eq '^/usr/share/opencode/i18n/[^/]+\.spans$' <<< "$files"
+              if grep -q browser-engine <<< "$files"; then
+                echo "::error::The RPM bundles a browser engine; the build must trust the published one."
+                exit 1
+              fi
+              binary=$(mktemp)
+              rpm2archive - < "$rpm_file" | tar -xzO ./usr/bin/opencode > "$binary"
+              grep -aq "$PIN" "$binary"
+              grep -aq "$CEF_PIN" "$binary"
+              grep -aq "$OFFICE_PIN" "$binary"
+              dnf -qy --disablerepo=fedora-cisco-openh264 --setopt=install_weak_deps=False --setopt=timeout=30 --setopt=retries=2 install "$rpm_file"
+              [[ "$(/usr/bin/opencode --version)" == "opencode-rune $EXPECTED (stable)" ]]
+            '
+          {
+            echo "engine_channel=$engine_channel"
+            echo "engine=$engine"
+            echo "rune_rev=$rune_rev"
+            echo "wrapper_pin=$browser_wrapper_sha256"
+            echo "cef_pin=$browser_cef_sha256"
+            echo "office_pin=$office_sha256"
+          } >> "$GITHUB_OUTPUT"
+          rm -f "$info"
+
+      - name: Upload the RPM
+        uses: ./.github/release/upload
+        with:
+          name: opencode-${{ env.OPENCODE_RUNE_VERSION }}-1.x86_64
+          path: ${{ github.workspace }}/out
+          retention-days: "14"
+
+      - name: Remove the build tree
+        if: always()
+        run: sudo rm -rf "$RUNNER_TEMP/src"
+
+      - name: Summarize
+        run: |
+          {
+            echo "### Personal Fedora RPM"
+            echo
+            echo "- Identity: opencode / OpenCode / ai.opencode.desktop (stable)"
+            echo "- Linux profile: opencode-desktop"
+            echo "- Version: $OPENCODE_RUNE_VERSION"
+            echo "- Commit: $(git rev-parse --short=9 HEAD)"
+            echo "- Rune rev: ${{ steps.verify.outputs.rune_rev }}"
+            echo "- Engine channel: ${{ steps.verify.outputs.engine_channel }}"
+            echo "- Engine: ${{ steps.verify.outputs.engine }}"
+            echo "- Engine release: ${{ needs.engine.outputs.tag }} (version ${{ needs.engine.outputs.version }}, reused: ${{ needs.engine.outputs.reused }})"
+            echo "- Engine source: ${{ needs.engine.outputs.source }}"
+            echo "- Wrapper SHA-256: ${{ steps.verify.outputs.wrapper_pin }}"
+            echo "- CEF SHA-256: ${{ steps.verify.outputs.cef_pin }}"
+            echo "- Office SHA-256: ${{ steps.verify.outputs.office_pin }}"
+            echo
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            for f in out/*.rpm; do
+              echo "| $(basename "$f") | $(du -h "$f" | cut -f1) | $(sha256sum "$f" | cut -d' ' -f1) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

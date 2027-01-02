@@ -1,11 +1,14 @@
 //! Windowless CEF renders on the session's GPU, through the display backend's buffer allocator.
 //!
-//! X11 Ozone is preferred whenever an X server answers (including XWayland on a Wayland session):
-//! it is the only Ozone backend whose `OnAcceleratedPaint` hands dmabufs, it keeps ANGLE on
-//! Vulkan enabled when a real hardware Vulkan device is present, and its BGRA `OnPaint` fallback
-//! honours `ScreenInfo::device_scale_factor` (Wayland Ozone in CEF 156 disables Vulkan and paints
-//! BGRA at DIP dimensions instead of device pixels, breaking fractional/HiDPI scaling under Rune's
-//! `surface_unscaled(true)`).
+//! On Wayland the engine uses native Wayland Ozone with ANGLE GL (Ozone/Wayland does not support
+//! Vulkan compositing) and disables Chromium's `WaylandFractionalScaleV1` feature: OSR views have
+//! no native window, so per-window Wayland scaling would replace the embedder's
+//! `device_scale_factor` from `CefRenderHandler::GetScreenInfo()` with 1.0, rendering at DIP instead
+//! of device pixels. Rune handles Wayland fractional scaling for the host surface; CEF renders at
+//! the screen info it supplies. Wayland defaults to BGRA dmabufs; CEF's native shared-texture
+//! dmabuf path is opt-in via `OPENCODE_BROWSER_WAYLAND_SHARED_TEXTURE=1` until Linux accelerated
+//! popup frames are composited. On X11, X11 Ozone keeps ANGLE Vulkan and its dmabuf / BGRA
+//! `OnPaint` fallback.
 //!
 //! On Linux VMs, WSLg, and GPUs lacking hardware Vulkan (or software-only Vulkan ICDs such as
 //! lavapipe/llvmpipe/SwiftShader), forcing `--use-angle=vulkan --disable-software-rasterizer`
@@ -70,6 +73,12 @@ fn env_truthy(name: &str) -> bool {
 
 fn dmabuf_disabled() -> bool {
     std::env::var_os("OPENCODE_BROWSER_DISABLE_DMABUF").is_some_and(|v| v == "1")
+}
+
+/// Opt-in for native Wayland CEF shared textures. Linux `on_accelerated_paint` drops popup
+/// frames today, so keep the tested BGRA dmabuf path as the Wayland default.
+fn wayland_shared_texture_enabled() -> bool {
+    env_truthy("OPENCODE_BROWSER_WAYLAND_SHARED_TEXTURE")
 }
 
 /// Honors explicit `OPENCODE_BROWSER_LINUX_GPU` (`vulkan`, `gl`/`opengl`, `software`/`cpu`, `swiftshader`).
@@ -237,10 +246,18 @@ fn detect_gpu_backend() -> GpuBackend {
         return GpuBackend::SoftwareCompositing;
     }
     if let Some(forced) = explicit_gpu_override() {
+        if matches!(ozone(), Ozone::Wayland) && forced == GpuBackend::AngleVulkan {
+            eprintln!("browser engine: ANGLE Vulkan is not supported on Ozone/Wayland; using ANGLE GL");
+            return GpuBackend::AngleGl;
+        }
         return forced;
     }
     if matches!(ozone(), Ozone::Headless) || env_truthy("LIBGL_ALWAYS_SOFTWARE") {
         return GpuBackend::SoftwareCompositing;
+    }
+    // Ozone/Wayland rejects ANGLE Vulkan compositing; use ANGLE GL for the Wayland path.
+    if matches!(ozone(), Ozone::Wayland) {
+        return GpuBackend::AngleGl;
     }
     if env_truthy("OPENCODE_BROWSER_DISABLE_VULKAN") {
         return GpuBackend::AngleGl;
@@ -284,6 +301,7 @@ fn render_node_pci_ids(node: &str) -> Option<(u32, u32)> {
 pub fn pin_vulkan_device(node: &str) {
     let forced = explicit_gpu_override();
     if LAUNCH_MODE.get().is_some_and(|m| m.is_software())
+        || matches!(ozone(), Ozone::Wayland)
         || matches!(forced, Some(GpuBackend::AngleGl | GpuBackend::SoftwareCompositing | GpuBackend::ExplicitSwiftShader))
         || env_truthy("LIBGL_ALWAYS_SOFTWARE")
         || env_truthy("OPENCODE_BROWSER_DISABLE_VULKAN")
@@ -340,6 +358,35 @@ fn x_answers() -> bool {
     }
 }
 
+fn backend_hint_is(backend: &str) -> bool {
+    ["RUNE_UNIX_BACKEND", "WINIT_UNIX_BACKEND"].iter().find_map(|name| {
+        std::env::var_os(name).filter(|value| !value.is_empty())
+    }).is_some_and(|value| value.to_string_lossy().trim().eq_ignore_ascii_case(backend))
+}
+
+/// Actually connects to the Wayland socket (or checks the launcher-passed socket fd), matching
+/// `x_answers()` so a stale `WAYLAND_DISPLAY` cannot hide a working X11 server.
+fn wayland_answers() -> bool {
+    if let Some(fd) = std::env::var_os("WAYLAND_SOCKET").filter(|value| !value.is_empty()) {
+        return fd.to_string_lossy().trim().parse::<i32>().ok().is_some_and(|fd| {
+            fd >= 0 && std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists()
+        });
+    }
+    let Some(display) = std::env::var_os("WAYLAND_DISPLAY").filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let display = std::path::PathBuf::from(display);
+    let path = if display.is_absolute() {
+        display
+    } else {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        std::path::PathBuf::from(runtime).join(display)
+    };
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
 /// Chooses the platform; returns the render node for linear dmabuf transport whenever the app
 /// imports dmabufs (`--dmabuf-device`), negotiated software OSR is inactive, and a display backend
 /// (X11 or Wayland) answers.
@@ -347,21 +394,26 @@ pub fn plan(node: Option<String>, launch_mode: crate::startup::LaunchMode) -> Op
     let _ = LAUNCH_MODE.set(launch_mode);
     let forced = std::env::var("OPENCODE_BROWSER_OZONE_PLATFORM").ok();
     let x = x_answers();
-    let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+    let wayland = wayland_answers();
+    let backend_x11 = backend_hint_is("x11");
+    let backend_wayland = backend_hint_is("wayland");
+    let forced_vulkan = explicit_gpu_override() == Some(GpuBackend::AngleVulkan);
+    let prefer_wayland = wayland && !backend_x11 && (backend_wayland || !forced_vulkan || !x);
     let ozone = match forced.as_deref().map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("wayland") && wayland => Ozone::Wayland,
         Some(v) if v.eq_ignore_ascii_case("x11") && x => Ozone::X11,
-        _ => match (x, wayland) {
-            (true, _) => Ozone::X11,
-            (false, true) => Ozone::Wayland,
-            (false, false) => {
-                eprintln!(
-                    "browser engine: no display answers (WAYLAND_DISPLAY unset, DISPLAY {}); headless ozone",
-                    if set("DISPLAY") { "doesn't answer" } else { "unset" }
-                );
-                Ozone::Headless
-            }
-        },
+        _ if backend_x11 && x => Ozone::X11,
+        _ if backend_wayland && wayland => Ozone::Wayland,
+        _ if prefer_wayland => Ozone::Wayland,
+        _ if x => Ozone::X11,
+        _ if wayland => Ozone::Wayland,
+        _ => {
+            eprintln!(
+                "browser engine: no display answers (WAYLAND_DISPLAY unset, DISPLAY {}); headless ozone",
+                if set("DISPLAY") { "doesn't answer" } else { "unset" }
+            );
+            Ozone::Headless
+        }
     };
     let _ = OZONE.set(ozone);
     if launch_mode.is_software()
@@ -382,18 +434,19 @@ fn ozone() -> Ozone {
     OZONE.get().copied().unwrap_or(Ozone::Headless)
 }
 
-/// Whether CEF was configured with X11 Ozone (`ozone-platform=x11`).
-pub fn is_x11() -> bool {
-    matches!(ozone(), Ozone::X11)
+/// Whether CEF is configured with native Wayland Ozone.
+pub fn is_wayland() -> bool {
+    matches!(ozone(), Ozone::Wayland)
 }
 
-/// Whether the host app runs on Wayland while CEF uses X11 Ozone (XWayland), matching
-/// `browser_pane::client::host_is_wayland()` + `is_x11()` (#1308, #2711).
+/// Whether the host app runs on Wayland and CEF's native clipboard cannot reach the Wayland
+/// host clipboard (X11 Ozone under XWayland, or native Wayland Ozone OSR clipboard limitations),
+/// matching `browser_pane::client::host_is_wayland()` (#1308, #2711).
 pub fn uses_host_clipboard() -> bool {
-    if !is_x11() {
+    if !matches!(ozone(), Ozone::X11 | Ozone::Wayland) {
         return false;
     }
-    if std::env::var_os("WINIT_UNIX_BACKEND").is_some_and(|v| v.eq_ignore_ascii_case("x11")) {
+    if backend_hint_is("x11") {
         return false;
     }
     set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")
@@ -413,6 +466,10 @@ pub fn transport(gpu: Option<Result<Arc<Gpu>, String>>) -> Transport {
             eprintln!("browser engine: ozone={ozone:?} gpu={backend:?} transport=dmabuf fps={fps} ({})", gpu.node);
             Transport::Dmabuf(gpu)
         }
+        (Ozone::Wayland, GpuBackend::AngleGl, Some(Ok(gpu))) if wayland_shared_texture_enabled() => {
+            eprintln!("browser engine: ozone={ozone:?} gpu={backend:?} transport=dmabuf fps={fps} ({})", gpu.node);
+            Transport::Dmabuf(gpu)
+        }
         (Ozone::X11 | Ozone::Wayland, _, Some(Ok(gpu))) => {
             eprintln!("browser engine: ozone={ozone:?} gpu={backend:?} transport=bgra-dmabuf fps={fps} ({})", gpu.node);
             Transport::BgraDmabuf(gpu)
@@ -429,13 +486,13 @@ pub fn transport(gpu: Option<Result<Arc<Gpu>, String>>) -> Transport {
 }
 
 pub fn configure(cmd: &mut CommandLine, software_compositing: bool) {
-    let value = |key: &str, val: &str| cmd.append_switch_with_value(Some(&key.into()), Some(&val.into()));
     let platform = match ozone() {
         Ozone::X11 => "x11",
         Ozone::Wayland => "wayland",
         Ozone::Headless => "headless",
     };
-    value("ozone-platform", platform);
+    cmd.append_switch_with_value(Some(&"ozone-platform".into()), Some(&platform.into()));
+    let value = |key: &str, val: &str| cmd.append_switch_with_value(Some(&key.into()), Some(&val.into()));
     let backend = if software_compositing {
         GpuBackend::SoftwareCompositing
     } else {

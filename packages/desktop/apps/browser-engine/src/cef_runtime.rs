@@ -482,6 +482,13 @@ wrap_app! {
             if !features.contains(&"WebAssemblyTrapHandler") {
                 features.push("WebAssemblyTrapHandler");
             }
+            // Ozone/Wayland's per-window scaling overrides the embedder's device_scale_factor
+            // with 1.0 for an OSR view (no native window to query). Let Rune own Wayland
+            // fractional scaling and have CEF render at the `GetScreenInfo()` scale instead.
+            #[cfg(target_os = "linux")]
+            if crate::linux_gpu::is_wayland() && !features.contains(&"WaylandFractionalScaleV1") {
+                features.push("WaylandFractionalScaleV1");
+            }
             let merged = features.join(",");
             cmd.append_switch_with_value(Some(&"disable-features".into()), Some(&merged.as_str().into()));
             cmd.append_switch_with_value(

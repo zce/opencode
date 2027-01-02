@@ -237,7 +237,9 @@ pub enum EngineMsg {
         /// `CopiedText`, and `ContextMenuCommand::{CopyToHost, CutToHost}`).
         #[serde(default)]
         host_clipboard: bool,
-        /// Linux: CEF initialized with X11 Ozone (`ozone-platform=x11`), whose clipboard is X11.
+        /// Linux: CEF's native clipboard cannot reach the host Wayland clipboard, so clipboard
+        /// operations must use the host bridge (X11 Ozone under XWayland or native Wayland Ozone
+        /// OSR). The field keeps its legacy wire name.
         #[serde(default)]
         x11_clipboard: bool,
         /// The engine retains a bounded LRU of single last-frame snapshots across tab switches.

@@ -16,7 +16,10 @@ use super::BrowserHost;
 fn host_is_wayland() -> bool {
     static IS_WAYLAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IS_WAYLAND.get_or_init(|| {
-        if std::env::var_os("WINIT_UNIX_BACKEND").is_some_and(|v| v.eq_ignore_ascii_case("x11")) {
+        let backend = std::env::var_os("RUNE_UNIX_BACKEND")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("WINIT_UNIX_BACKEND").filter(|v| !v.is_empty()));
+        if backend.is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("x11")) {
             return false;
         }
         std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -76,9 +79,9 @@ impl BrowserHost {
     }
 
     /// Whether browser text Copy/Cut/Paste should route through Rune's host clipboard instead of
-    /// CEF's native clipboard. Active on Linux when Rune runs on Wayland while CEF runs under X11
-    /// Ozone (XWayland), where CEF touching the X11 clipboard breaks the Wayland host clipboard
-    /// until a window focus cycle (#1308).
+    /// CEF's native clipboard. Active on Linux when Rune runs on Wayland and the engine reports
+    /// that CEF's native clipboard cannot reach the Wayland host clipboard (X11 Ozone under
+    /// XWayland, or native Wayland Ozone OSR) (#1308, #2711).
     pub fn uses_host_clipboard(&self) -> bool {
         #[cfg(target_os = "linux")]
         {

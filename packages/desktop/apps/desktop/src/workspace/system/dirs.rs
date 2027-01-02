@@ -48,7 +48,12 @@ pub(crate) fn app() -> Option<&'static AppDirs> {
         if dirs.is_rooted() {
             return Some(dirs);
         }
-        AppDirs::new(if cfg!(debug_assertions) { DEBUG_APP_ID } else { release_id() })
+        let id = match option_env!("OPENCODE_RUNE_APP_DIR").filter(|id| !id.is_empty()) {
+            Some(id) => id.to_owned(),
+            None if cfg!(debug_assertions) => DEBUG_APP_ID.to_owned(),
+            None => release_id().to_owned(),
+        };
+        AppDirs::new(&id)
     })
     .as_ref()
 }
